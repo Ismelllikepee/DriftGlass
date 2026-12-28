@@ -1,0 +1,198 @@
+
+name: Build Driftglass ISO
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: driftglass-iso-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-iso:
+    name: Build Debian Trixie ISO
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Validate wallpaper assets
+        shell: bash
+        run: |
+          set -euo pipefail
+          for image in lake-day.jpg lake-twilight.jpg lake-night.jpg; do
+            if [[ ! -s "$image" ]]; then
+              echo "Missing or empty wallpaper: $image" >&2
+              exit 1
+            fi
+          done
+
+      - name: Create ISO build script
+        shell: bash
+        run: |
+          cat > build.sh <<'BUILD'
+          #!/usr/bin/env bash
+          set -Eeuo pipefail
+          export DEBIAN_FRONTEND=noninteractive
+
+          apt-get update
+          apt-get install -y --no-install-recommends live-build ca-certificates
+
+          BUILD_DIR=/tmp/driftglass-build
+          mkdir -p "$BUILD_DIR"
+          cd "$BUILD_DIR"
+
+          lb config \
+            --distribution trixie \
+            --architectures amd64 \
+            --binary-images iso-hybrid \
+            --archive-areas "main contrib non-free non-free-firmware" \
+            --iso-volume DRIFTGLASS \
+            --image-name driftglass \
+            --apt-recommends true \
+            --debian-installer false \
+            --bootappend-live "boot=live components hostname=driftglass"
+
+          mkdir -p \
+            config/package-lists \
+            config/includes.chroot/usr/share/backgrounds/driftglass \
+            config/includes.chroot/usr/local/bin \
+            config/includes.chroot/etc/xdg/autostart \
+            config/hooks/normal
+
+          cat > config/package-lists/driftglass.list.chroot <<'PKGS'
+          live-boot
+          live-config
+          live-config-systemd
+          systemd-sysv
+          network-manager
+          wpasupplicant
+          sudo
+          locales
+          kde-plasma-desktop
+          sddm
+          plasma-workspace
+          plasma-nm
+          plasma-pa
+          papirus-icon-theme
+          firefox-esr
+          dolphin
+          gwenview
+          elisa
+          kate
+          konsole
+          virt-manager
+          qemu-system-x86
+          ovmf
+          libvirt-daemon-system
+          calamares
+          calamares-settings-debian
+          firmware-linux
+          firmware-iwlwifi
+          firmware-realtek
+          firmware-atheros
+          PKGS
+
+          install -m 0644 /work/lake-day.jpg \
+            config/includes.chroot/usr/share/backgrounds/driftglass/lake-day.jpg
+          install -m 0644 /work/lake-twilight.jpg \
+            config/includes.chroot/usr/share/backgrounds/driftglass/lake-twilight.jpg
+          install -m 0644 /work/lake-night.jpg \
+            config/includes.chroot/usr/share/backgrounds/driftglass/lake-night.jpg
+
+          cat > config/includes.chroot/usr/local/bin/driftglass-wallpaper <<'SCRIPT'
+          #!/usr/bin/env bash
+          set -u
+
+          WALLPAPER_DIR=/usr/share/backgrounds/driftglass
+          LAST_WALLPAPER=""
+
+          while true; do
+            hour_string=$(date +%H)
+            hour=$((10#$hour_string))
+
+            if (( hour >= 7 && hour < 17 )); then
+              wallpaper=day
+            elif (( hour >= 5 && hour < 7 )) || (( hour >= 17 && hour < 19 )); then
+              wallpaper=twilight
+            else
+              wallpaper=night
+            fi
+
+            if [[ "$wallpaper" != "$LAST_WALLPAPER" ]]; then
+              image="$WALLPAPER_DIR/lake-$wallpaper.jpg"
+              if [[ -f "$image" ]] && command -v plasma-apply-wallpaperimage >/dev/null 2>&1; then
+                if plasma-apply-wallpaperimage "$image"; then
+                  LAST_WALLPAPER=$wallpaper
+                fi
+              fi
+            fi
+
+            sleep 300
+          done
+          SCRIPT
+          chmod 0755 config/includes.chroot/usr/local/bin/driftglass-wallpaper
+
+          cat > config/includes.chroot/etc/xdg/autostart/driftglass-wallpaper.desktop <<'DESKTOP'
+          [Desktop Entry]
+          Type=Application
+          Name=Driftglass Wallpaper
+          Comment=Automatically changes the wallpaper throughout the day
+          Exec=/usr/local/bin/driftglass-wallpaper
+          Terminal=false
+          X-KDE-autostart-after=panel
+          OnlyShowIn=KDE;
+          DESKTOP
+
+          printf '%s\n' 'Driftglass 1.0' > \
+            config/includes.chroot/etc/driftglass-release
+
+          lb build
+
+          mapfile -t iso_files < <(find . -type f -name '*.iso' -print)
+          if (( ${#iso_files[@]} != 1 )); then
+            echo "Expected exactly one ISO, found ${#iso_files[@]}" >&2
+            printf '%s\n' "${iso_files[@]}" >&2
+            exit 1
+          fi
+
+          install -m 0644 "${iso_files[0]}" /work/driftglass.iso
+          cd /work
+          sha256sum driftglass.iso > driftglass.iso.sha256
+          test -s driftglass.iso
+          BUILD
+          chmod +x build.sh
+
+      - name: Build ISO in Debian Trixie container
+        shell: bash
+        run: |
+          docker run --rm --privileged \
+            --volume "${{ github.workspace }}:/work" \
+            --workdir /work \
+            debian:trixie \
+            bash /work/build.sh
+
+      - name: Verify ISO output
+        shell: bash
+        run: |
+          set -euo pipefail
+          test -s driftglass.iso
+          test -s driftglass.iso.sha256
+          file driftglass.iso
+          cat driftglass.iso.sha256
+
+      - name: Upload ISO artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: driftglass-iso
+          path: |
+            driftglass.iso
+            driftglass.iso.sha256
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
